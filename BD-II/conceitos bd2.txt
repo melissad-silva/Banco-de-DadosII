@@ -1,0 +1,136 @@
+view snowflake: consolida os dados das locações, unindo as tabelas de cliente, veículo e marca filtrando apenas os que ainda não foram devolvidos
+
+CREATE OR REPLACE VIEW vw_relatorio_alugueis_ativos AS
+SELECT 
+    a.id AS codigo_aluguel,
+    c.nome AS cliente,
+    v.placa,
+    m.descricao AS modelo_carro,
+    a.data AS data_retirada,
+    a.data_prevista_entrega,
+    a.valor
+FROM bd2_aluguel a
+JOIN bd2_cliente c ON a.cliente = c.id
+JOIN bd2_veiculo v ON a.veiculo = v.id
+JOIN bd2_modelo m ON v.modelo = m.id
+WHERE a.data_entrega IS NULL; 
+
+SELECT * FROM vw_relatorio_alugueis_ativos
+
+stored procedure: 
+
+CREATE OR REPLACE PROCEDURE sp_listar_veiculos_por_cor(p_cor VARCHAR)
+RETURNS TABLE()
+LANGUAGE SQL
+AS
+$$
+DECLARE
+    res RESULTSET DEFAULT (SELECT placa, modelo, status FROM bd2_veiculo WHERE cor = :p_cor);
+BEGIN
+    RETURN TABLE(res);
+END;
+$$;
+
+CALL sp_listar_veiculos_por_cor('Prata');
+
+transação: 
+
+-- Inicia a transação
+BEGIN TRANSACTION;
+
+-- Passo 1: Insere a locadora
+INSERT INTO bd2_locadora (cnpj, razao_social, endereco) 
+VALUES ('77788899000155', 'Locadora Automatica', 'Av. das Araucarias, 100');
+
+-- Passo 2: Define a variável usando o ID da linha acima
+SET ultimo_id = (SELECT id FROM bd2_locadora WHERE cnpj = '77788899000155');
+
+-- Passo 3: Insere o telefone usando a variável
+INSERT INTO bd2_telefone_locadora (locadora, telefone) 
+VALUES ($ultimo_id, '(41) 9999-8888');
+
+-- Finaliza
+COMMIT;
+
+-- Passo 4: Verificação (prova que funcionou)
+SELECT * FROM bd2_telefone_locadora WHERE locadora = (SELECT id FROM bd2_locadora WHERE cnpj = '77788899000155');
+
+cursor:
+EXECUTE IMMEDIATE $$
+DECLARE
+    v_modelo_nome STRING;
+    v_contador INT DEFAULT 0;
+    -- Declaramos o cursor para pegar todos os modelos
+    c1 CURSOR FOR SELECT descricao FROM bd2_modelo;
+BEGIN
+    OPEN c1;
+    -- O loop FOR faz o cursor percorrer linha por linha
+    FOR registro IN c1 DO
+        v_modelo_nome := registro.descricao;
+        v_contador := v_contador + 1;
+    END FOR;
+    CLOSE c1;
+    
+    -- Retornamos uma frase provando que o cursor leu os itens
+    RETURN 'O cursor percorreu ' || v_contador || ' modelos de veículos.';
+END;
+$$;
+
+tabela temporária:
+
+CREATE OR REPLACE TEMPORARY TABLE temp_revisao_urgente AS
+SELECT placa, modelo, km_atual 
+FROM bd2_veiculo 
+WHERE km_atual > 40000;
+
+SELECT * FROM temp_revisao_urgente;
+
+função: Uma função para calcular o valor total de um aluguel com base nos dias e no valor da diária.
+
+CREATE OR REPLACE FUNCTION fn_calcula_total_aluguel(dias INT, valor_diaria FLOAT)
+RETURNS FLOAT
+AS
+$$
+  dias * valor_diaria
+$$;
+
+-- Como testar (SELECT):
+SELECT 
+    nome_motorista, 
+    valor as valor_pago, 
+    fn_calcula_total_aluguel(10, 150.0) as simulacao_10_dias 
+FROM bd2_aluguel;
+
+Event Scheduler (Tasks): Uma tarefa que roda a cada 1 minuto (para teste) e coloca carros com KM muito alta em "Manutenção".
+
+CREATE OR REPLACE TASK task_manutencao_automatica
+  WAREHOUSE = COMPUTE_WH
+  SCHEDULE = '1 MINUTE' -- Pode usar CRON também
+AS
+  UPDATE bd2_veiculo 
+  SET status = 'Manutenção' 
+  WHERE km_atual > 45000 AND status = 'Disponível';
+
+-- IMPORTANTE: No Snowflake, as Tasks nascem "Suspensas". Você precisa ligar:
+ALTER TASK task_manutencao_automatica RESUME;
+
+Triggers (Streams)
+Aqui está o "pulo do gato" para a sua nota: O Snowflake não possui Triggers convencionais (BEFORE/AFTER INSERT). Por quê? Porque triggers travam a tabela e diminuem a performance em bancos de grande porte.
+
+Em vez disso, ele usa STREAMS. Um Stream funciona como um "rastreador" que captura todas as mudanças (Insert, Update, Delete) em uma tabela para que você possa agir sobre elas depois.
+
+Cenário: Criar um "Gatilho" que vigia a tabela de veículos.
+
+-- Criando o Stream (O "Gatilho")
+CREATE OR REPLACE STREAM stream_auditoria_veiculos ON TABLE bd2_veiculo;
+
+-- Para testar: Faça uma alteração qualquer na tabela de veículos
+UPDATE bd2_veiculo SET cor = 'Azul Royal' WHERE id = 'VEIC001';
+
+-- Veja o "Trigger" em ação: O Stream guardou a linha que mudou!
+SELECT * FROM stream_auditoria_veiculos;
+
+(Funcionalidade Extra)
+Como o professor pediu algo que o MySQL não tem, use o Zero-Copy Cloning.
+
+No MySQL, se você quiser duplicar seu banco de locadora para testes, você teria que exportar tudo e importar de novo (gastando tempo e espaço). No Snowflake, você faz um Clone instantâneo que não ocupa espaço extra. Isso é possível porque o Snowflake separa os metadados dos dados físicos. O clone apenas aponta para os mesmos arquivos de dados até que alguém tente alterá-los
